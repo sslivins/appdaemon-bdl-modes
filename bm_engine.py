@@ -45,7 +45,11 @@ DEFAULTS = {
     "climate_gap_s": 1.5,           # min gap between climate.* writes
     "tb_entity": "sensor.thermal_battery_status",
     "tb_wait_s": 900,
+    "hub_wait_s": 600,              # hub apps finishing away (warn after)
+    "hub_poll_s": 15,
 }
+
+HUB_OK_PHASES = ("done", "partial")
 
 
 class Superseded(Exception):
@@ -58,7 +62,7 @@ class Stopping(Exception):
 
 class Engine:
     def __init__(self, ha, store, notify, log, clock=time.time, config=None,
-                 sleep=None, tz=None):
+                 sleep=None, tz=None, hub=None):
         """ha:     object with call(action, data) -> (ok, err) and
                    get(entity_id) -> state dict | None
         store:  object with load() -> dict|None, save(dict),
@@ -67,8 +71,12 @@ class Engine:
         log:    callable(msg, level="INFO")
         sleep:  optional callable(seconds) for tests (default waits on the
                    wake condition so commands/stop interrupt it)
-        tz:     tzinfo for the local-clock house_start (default UTC)"""
+        tz:     tzinfo for the local-clock house_start (default UTC)
+        hub:    optional bm_hub.HubClient-like object with
+                   set(state, request_id, arrival) -> (results, err) and
+                   status() -> (participants, err); None skips hub steps"""
         self.ha, self.store, self.notify, self.log = ha, store, notify, log
+        self.hub = hub
         self.clock = clock
         self.tz = tz or dt.timezone.utc
         self.cfg = dict(DEFAULTS)
@@ -552,7 +560,7 @@ class Engine:
             self._check(gen)
             with self.lock:
                 s["progress"] = a.get("description")
-            ok, err = self._exec_action(op, a, gen)
+            ok, err = self._exec_action(op, a, gen, s)
             if not ok:
                 failed.add(i)
                 errors.append("%s: %s" % (a.get("description")
@@ -560,10 +568,14 @@ class Engine:
             self._sleep(0 if op["dry_run"] else a.get("delay_after", 0), gen)
         return (not failed), failed, "; ".join(errors) or None
 
-    def _exec_action(self, op, a, gen):
+    def _exec_action(self, op, a, gen, s=None):
         action, data = a["action"], a.get("data", {})
         if action == bm_steps.WAIT_THERMAL_BATTERY:
             return self._wait_tb(op, gen)
+        if action == bm_steps.HUB_SET:
+            return self._hub_set(op, data["state"], gen)
+        if action == bm_steps.HUB_WAIT:
+            return self._hub_wait(op, data["state"], gen, s)
         if op["dry_run"]:
             self.log("[dry_run] %s %s" % (action, data))
             return True, None
@@ -615,6 +627,94 @@ class Engine:
                 return False, "thermal battery still %s after %d min" % (
                     st.get("state"), self.cfg["tb_wait_s"] // 60)
             self._sleep(15, gen)
+
+    # ------------------------------------------------------------ hub apps
+    def _hub_request_id(self, op, state):
+        return "bdl_modes:%s:%s" % (op["id"], state)
+
+    def _hub_set(self, op, state, gen):
+        """Tell the hub's occupancy apps the new state. Re-sending the same
+        request id is harmless, so quick retries just send again."""
+        if op["dry_run"]:
+            self.log("[dry_run] hub occupancy -> %s" % state)
+            return True, None
+        if self.hub is None:
+            self.log("hub not configured; skipping hub apps (%s)" % state)
+            return True, None
+        rid = self._hub_request_id(op, state)
+        arrival = None
+        if state == "preparing" and op.get("arrival"):
+            arrival = dt.datetime.fromtimestamp(
+                op["arrival"], self.tz).isoformat()
+        self._check(gen)
+        results, err = self.hub.set(state, rid, arrival)
+        if err:
+            return False, err
+        accepted = sorted(r["app"] for r in results if r.get("accepted"))
+        with self.lock:
+            op.setdefault("hub", {})[state] = {
+                "request_id": rid, "apps": accepted, "sent": self.clock()}
+            self._log_op("hub %s accepted by %s" % (
+                state, ", ".join(accepted) or "no apps"))
+            self._save()
+        bad = ["%s: %s" % (r.get("label") or r["app"], r.get("error"))
+               for r in results if not r.get("accepted")]
+        return (False, "; ".join(bad)) if bad else (True, None)
+
+    def _hub_wait(self, op, state, gen, s=None):
+        """Wait for the apps that accepted ``state`` to finish. ``partial``
+        (some devices unreachable) counts as done; ``failed`` or the timeout
+        fails the step, which only warns: nothing later depends on it.
+
+        An app now holding another request (e.g. Frame switched itself home
+        for a guest stay) is not waited for and never re-asked."""
+        if op["dry_run"] or self.hub is None:
+            return True, None
+        sent = (op.get("hub") or {}).get(state)
+        if not sent or not sent["apps"]:
+            return True, None
+        rid, waiting = sent["request_id"], set(sent["apps"])
+        t0 = self.clock()
+        notes, bad, err = {}, {}, None
+        while True:
+            self._check(gen)
+            rows, err = self.hub.status()
+            for r in rows or []:
+                app = r.get("app")
+                if app not in waiting:
+                    continue
+                label = r.get("label") or app
+                if r.get("request_id") != rid:
+                    waiting.discard(app)
+                    notes[app] = "%s moved on to %s" % (
+                        label, r.get("request_id"))
+                elif r.get("phase") in HUB_OK_PHASES:
+                    waiting.discard(app)
+                    if r.get("phase") == "partial":
+                        notes[app] = "%s partial: %s" % (label, r.get("detail"))
+                elif r.get("phase") == "failed":
+                    waiting.discard(app)
+                    bad[app] = "%s failed: %s" % (label, r.get("detail"))
+                elif s is not None:
+                    with self.lock:
+                        s["progress"] = "%s: %s" % (label, r.get("detail")
+                                                    or r.get("phase"))
+            if not waiting:
+                break
+            if self.clock() - t0 >= self.cfg["hub_wait_s"]:
+                for app in waiting:
+                    bad[app] = "%s not done after %d min" % (
+                        app, self.cfg["hub_wait_s"] // 60)
+                if err:
+                    bad["_hub"] = err
+                break
+            self._sleep(self.cfg["hub_poll_s"], gen)
+        with self.lock:
+            for msg in notes.values():
+                self._log_op("hub %s: %s" % (state, msg))
+        if bad:
+            return False, "; ".join(bad.values())
+        return True, None
 
 
 # ------------------------------------------------------------- verification

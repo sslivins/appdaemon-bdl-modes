@@ -184,7 +184,7 @@ class TestHome(Base):
     def test_skip_steps(self):
         self.e.start("home", "heating", skip_steps=["media_on"])
         self.drain()
-        self.assertEqual(self.ha.calls_for("switch.office_tv_socket_1"), [])
+        self.assertEqual(self.ha.calls_for("switch.office_tv_socket_2"), [])
         self.assertEqual(self.step(self.e.status(), "media_on")["status"],
                          "skipped")
         self.assertEqual(self.e.status()["status"], "done")
@@ -345,7 +345,7 @@ class TestPreheat(Base):
         self.assertNotIn("climate.hot_tub_heater", self.ha.states)
         self.drain(until=arr - 1)
         self.assertIn("climate.hot_tub_heater", self.ha.states)
-        self.assertNotIn("switch.office_tv_socket_1", self.ha.states)
+        self.assertNotIn("switch.office_tv_socket_2", self.ha.states)
         self.drain()
         op = self.e.status()
         self.assertEqual(op["status"], "done")
@@ -549,6 +549,226 @@ class TestThermalBatteryHandoff(Base):
                          "failed")
         self.assertTrue(self.ha.calls_for("climate.main_floor"))
         self.assertEqual(len(self.notes), 1)
+
+
+class FakeHub:
+    """The hub's occupancy tools: apps accept a state and finish after
+    ``finish_after`` seconds (None = never) in phase ``phase``."""
+
+    def __init__(self, clock, ha):
+        self.clock, self.ha = clock, ha
+        self.sets = []           # (t, state, request_id, arrival, n_ha_calls)
+        self.polls = 0
+        self.down = False
+        self.apps = {"frame": {"label": "TV photos", "accept": True,
+                               "finish_after": 60, "phase": "done",
+                               "detail": "All 5 TVs ready"}}
+        self.rows = {}
+
+    def set(self, state, request_id, arrival=None):
+        self.sets.append((self.clock(), state, request_id, arrival,
+                          len(self.ha.calls)))
+        if self.down:
+            return None, "hub unreachable: boom"
+        out = []
+        for app, c in self.apps.items():
+            if c["accept"] is True:
+                if (self.rows.get(app) or {}).get("request_id") != request_id:
+                    self.rows[app] = {"state": state, "phase": "working",
+                                      "request_id": request_id,
+                                      "t": self.clock()}
+                out.append({"app": app, "label": c["label"],
+                            "accepted": True, "error": ""})
+            else:
+                out.append({"app": app, "label": c["label"],
+                            "accepted": False, "error": c["accept"]})
+        return out, None
+
+    def status(self):
+        self.polls += 1
+        if self.down:
+            return None, "hub unreachable: boom"
+        out = []
+        for app, c in self.apps.items():
+            r = self.rows.get(app) or {"state": "home", "request_id": None,
+                                       "phase": "done", "t": 0}
+            phase = r["phase"]
+            if (phase == "working" and c["finish_after"] is not None
+                    and self.clock() - r["t"] >= c["finish_after"]):
+                phase = c["phase"]
+            out.append({"app": app, "label": c["label"], "reachable": True,
+                        "state": r["state"], "request_id": r["request_id"],
+                        "phase": phase, "detail": c["detail"]})
+        return out, None
+
+    def states_sent(self):
+        return [s for _, s, _, _, _ in self.sets]
+
+
+class TestHubApps(Base):
+    def make(self):
+        if not hasattr(self, "hub"):
+            self.hub = FakeHub(self.clock, self.ha)
+        return bm_engine.Engine(
+            self.ha, self.store, lambda t, m: self.notes.append((t, m)),
+            lambda m, level="INFO": None, clock=self.clock,
+            sleep=self.clock.sleep, hub=self.hub)
+
+    def test_vacation_tells_apps_first_and_waits_for_them(self):
+        self.hub.apps["frame"]["finish_after"] = 300
+        op = self.e.start("vacation", "heating")
+        self.drain()
+        op = self.e.status()
+        t, state, rid, arrival, n_ha = self.hub.sets[0]
+        self.assertEqual((state, n_ha, arrival), ("away", 0, None))
+        self.assertEqual(rid, "bdl_modes:%s:away" % op["id"])
+        s = self.step(op, "hub_away_wait")
+        self.assertEqual(s["status"], "success")
+        self.assertGreaterEqual(s["finished"], T0 + 300)
+        self.assertEqual(op["status"], "done")
+        self.assertEqual(self.notes, [])
+        self.assertEqual(self.hub.states_sent(), ["away"])
+
+    def test_bdl_modes_never_touches_the_tv_outlets(self):
+        # Frame owns them: it must clear the photos before power is cut.
+        for kind in ("vacation", "home"):
+            self.e.start(kind, "heating")
+            self.drain()
+        tv = [d["entity_id"] for _, _, d in self.ha.calls
+              if "tv_socket_1" in str(d.get("entity_id"))]
+        self.assertEqual(tv, [])
+        self.assertEqual(
+            self.ha.states["switch.office_tv_socket_2"]["state"], "on")
+
+    def test_partial_counts_as_done(self):
+        self.hub.apps["frame"].update(phase="partial",
+                                      detail="Office TV unreachable")
+        self.e.start("vacation", "heating")
+        self.drain()
+        op = self.e.status()
+        self.assertEqual(self.step(op, "hub_away_wait")["status"], "success")
+        self.assertEqual(op["status"], "done")
+        self.assertTrue(any("Office TV unreachable" in m
+                            for _, m in op["log"]))
+
+    def test_app_that_never_finishes_warns_but_vacation_completes(self):
+        self.hub.apps["frame"]["finish_after"] = None
+        self.e.start("vacation", "heating")
+        self.drain()
+        op = self.e.status()
+        s = self.step(op, "hub_away_wait")
+        self.assertEqual(s["status"], "failed")
+        self.assertIn("frame not done after 10 min", s["error"])
+        self.assertEqual(self.ha.states[bm_steps.OCCUPANCY_ENTITY]["state"],
+                         "away")
+        self.assertEqual(len(self.notes), 1)
+        self.assertEqual(self.hub.states_sent(), ["away"])
+
+    def test_app_failure_is_reported(self):
+        self.hub.apps["frame"].update(phase="failed", detail="boom")
+        self.e.start("vacation", "heating")
+        self.drain()
+        s = self.step(self.e.status(), "hub_away_wait")
+        self.assertEqual(s["status"], "failed")
+        self.assertIn("TV photos failed: boom", s["error"])
+
+    def test_app_that_moved_on_is_not_waited_for_or_asked_again(self):
+        # e.g. Frame switched itself home for a guest stay
+        self.hub.apps["frame"]["finish_after"] = None
+        orig = self.hub.status
+
+        def status():
+            self.hub.rows["frame"].update(request_id="auto:stay-1",
+                                          state="home", phase="done")
+            return orig()
+        self.hub.status = status
+        self.e.start("vacation", "heating")
+        self.drain()
+        op = self.e.status()
+        self.assertEqual(self.step(op, "hub_away_wait")["status"], "success")
+        self.assertEqual(self.hub.states_sent(), ["away"])
+        self.assertTrue(any("moved on to auto:stay-1" in m
+                            for _, m in op["log"]))
+
+    def test_refusing_app_fails_send_and_is_not_waited_for(self):
+        self.hub.apps["speakers"] = {"label": "Speakers",
+                                     "accept": "refused: not set up",
+                                     "finish_after": None, "phase": "done",
+                                     "detail": ""}
+        self.e.start("vacation", "heating")
+        self.drain()
+        op = self.e.status()
+        s = self.step(op, "hub_away")
+        self.assertEqual(s["status"], "failed")
+        self.assertIn("Speakers: refused: not set up", s["error"])
+        self.assertEqual(self.step(op, "hub_away_wait")["status"], "success")
+        self.assertEqual(len(self.notes), 1)
+
+    def test_hub_down_fails_hub_steps_only(self):
+        self.hub.down = True
+        self.e.start("vacation", "heating")
+        self.drain()
+        op = self.e.status()
+        self.assertEqual(self.step(op, "hub_away")["status"], "failed")
+        self.assertEqual(len(self.hub.sets), 4)   # quick retries
+        self.assertEqual(self.step(op, "hub_away_wait")["status"], "success")
+        self.assertEqual(self.step(op, "occupancy_away")["status"], "success")
+        self.assertEqual(op["status"], "failed")
+        s = self.step(op, "hub_away")
+        self.assertIn("hub unreachable", s["error"])
+        self.assertIn(s["alias"], bm_engine.unresolved(op, self.ha.get))
+
+    def test_preheat_prepares_apps_with_arrival_then_home(self):
+        import datetime as dt
+        arr = T0 + 48 * H
+        self.e.start("preheat", "heating", arrival=arr)
+        self.drain(until=arr - 1)
+        self.assertEqual(self.hub.states_sent(), ["preparing"])
+        _, _, _, arrival, _ = self.hub.sets[0]
+        self.assertEqual(dt.datetime.fromisoformat(arrival).timestamp(), arr)
+        self.assertLess(self.hub.sets[0][0], arr - 23 * H)
+        self.drain()
+        self.assertEqual(self.hub.states_sent(), ["preparing", "home"])
+        self.assertEqual(self.e.status()["status"], "done")
+
+    def test_home_sends_home_only_and_does_not_wait(self):
+        self.hub.apps["frame"]["finish_after"] = None
+        self.e.start("home", "heating")
+        self.drain()
+        self.assertEqual(self.hub.states_sent(), ["home"])
+        self.assertEqual(self.hub.polls, 0)
+        self.assertEqual(self.e.status()["status"], "done")
+
+    def test_dry_run_never_calls_the_hub(self):
+        self.e.start("vacation", "heating", dry_run=True)
+        self.drain()
+        self.assertEqual((self.hub.sets, self.hub.polls), ([], 0))
+
+    def test_no_hub_configured_skips_hub_steps(self):
+        self.hub = None
+        self.e = self.make()
+        self.e.start("vacation", "heating")
+        self.drain()
+        op = self.e.status()
+        self.assertEqual(self.step(op, "hub_away")["status"], "success")
+        self.assertEqual(op["status"], "done")
+
+    def test_coming_home_during_the_away_wait_stops_waiting(self):
+        self.hub.apps["frame"]["finish_after"] = None
+        state = {}
+
+        def sleep(s):
+            self.clock.sleep(s)
+            if self.hub.polls >= 3 and not state:
+                state["polls"] = self.hub.polls
+                self.e.start("home", "heating")
+        self.e._sleep_fn = sleep
+        self.e.start("vacation", "heating")
+        self.drain()
+        self.assertEqual(self.e.status()["kind"], "home")
+        self.assertEqual(self.hub.polls, state["polls"])
+        self.assertEqual(self.hub.states_sent(), ["away", "home"])
+        self.assertEqual(self.notes, [])
 
 
 class TestThread(unittest.TestCase):

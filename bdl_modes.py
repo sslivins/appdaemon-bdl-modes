@@ -23,6 +23,7 @@ except ImportError:  # unit tests
     hass = None
 
 import bm_engine
+import bm_hub
 import bm_steps
 
 STATUS_ENTITY = "sensor.bdl_modes_status"
@@ -127,11 +128,14 @@ class BdlModes(_Base):
         self.remote_notify = [r for r in (a.get("remote_notify") or [])
                               if r.get("url") and r.get("token")]
         self.ha = HAClient(a["ha_url"], a["ha_token"])
+        hub = None
+        if a.get("hub_url") and a.get("hub_token"):
+            hub = bm_hub.HubClient(a["hub_url"], a["hub_token"])
         here = os.path.dirname(os.path.abspath(__file__))
         self.store = Store(os.path.join(here, a.get("db", "bdl_modes.db")))
         self.engine = bm_engine.Engine(
             self.ha, self.store, self._push, self._say, config=a.get("engine"),
-            tz=self.tz)
+            tz=self.tz, hub=hub)
         self._thread = threading.Thread(target=self._loop, daemon=True,
                                         name="bdl_modes")
         self._thread.start()

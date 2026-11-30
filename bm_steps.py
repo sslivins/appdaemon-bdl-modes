@@ -53,8 +53,14 @@ _HEAT_DEMAND = "switch.aeco_1988_permanent_heat_demand"
 _COOL_DEMAND = "switch.aeco_1988_permanent_cool_demand"
 MODE_SWITCH_DELAY = 10
 
-# pseudo action handled by the engine (not an HA service)
+# pseudo actions handled by the engine (not HA services)
 WAIT_THERMAL_BATTERY = "bdl_modes/wait_thermal_battery"
+# Hub occupancy apps (e.g. Frame clears TV photos and cuts the TV outlets):
+# HUB_SET tells them the new state, HUB_WAIT waits for the apps that accepted
+# to finish. Each app decides what away/preparing/home means for its devices.
+HUB_SET = "bdl_modes/hub_set"
+HUB_WAIT = "bdl_modes/hub_wait"
+PSEUDO_ACTIONS = (WAIT_THERMAL_BATTERY, HUB_SET, HUB_WAIT)
 
 
 def _zone_setpoint(season, occupancy, entity_id):
@@ -233,17 +239,31 @@ def _fridge_step(away):
         ])
 
 
+# TV outlets (``*_tv_socket_1``) belong to the hub's Frame app: it clears the
+# TV photos before cutting power and powers up and reloads them on arrival.
 _MEDIA = [
-    ("switch.living_room_tv_socket_1", "Living Room TV", 0),
     ("switch.living_room_tv_socket_2", "Living Room Sonos", 1),
-    ("switch.basement_master_tv_socket_1", "Basement Master TV", 0),
-    ("switch.media_room_tv_socket_1", "Games Room TV", 0),
     ("switch.media_room_tv_socket_2", "Games Room Sonos", 1),
-    ("switch.office_tv_socket_1", "Office TV", 0),
     ("switch.office_tv_socket_2", "Office Sonos", 1),
-    ("switch.master_bedroom_tv_socket_1", "Master Bedroom TV", 0),
     ("switch.master_bedroom_tv_socket_2", "Master Bedroom Sonos", 0),
 ]
+
+_HUB_LABEL = {"away": "Away", "preparing": "Preparing", "home": "Home"}
+
+
+def _hub_set_step(state):
+    return _step("hub_" + state, "Hub Apps: %s" % _HUB_LABEL[state],
+                 "fas fa-tv", [
+        {"action": HUB_SET, "data": {"state": state},
+         "description": "Telling hub apps: %s" % state}])
+
+
+def _hub_wait_step(state):
+    return _step("hub_%s_wait" % state,
+                 "Hub Apps Finish %s" % _HUB_LABEL[state], "fas fa-tv", [
+        {"action": HUB_WAIT, "data": {"state": state},
+         "description": "Waiting for hub apps (%s)" % state}],
+        retry="once")
 
 
 def _media_step(on):
@@ -255,12 +275,14 @@ def _media_step(on):
             a["delay_after"] = delay
         acts.append(a)
     return _step("media_" + ("on" if on else "off"),
-                 "Turn %s Televisions & Sonos" % ("On" if on else "Off"),
-                 "fas fa-tv", acts)
+                 "Turn %s Sonos" % ("On" if on else "Off"),
+                 "fas fa-music", acts)
 
 
 def _vacation_steps(season):
     return [
+        # first, so the apps work while the rest runs
+        _hub_set_step("away"),
         _preset("water_heater_off", "Turn Off Water Heater", "fas fa-fire",
                 "climate.econet_hpwh", "Off"),
         _preset("hot_tub_away", "Set Hot Tub to Vacation Mode",
@@ -289,6 +311,7 @@ def _vacation_steps(season):
              "description": "Living Room fireplace power off"},
         ]),
         _occupancy_step("away"),
+        _hub_wait_step("away"),
     ]
 
 
@@ -307,13 +330,17 @@ def build_groups(kind, season):
         _heatpump_step(season, "home"),
         _thermostats_step(season, "home"),
     ]
+    if kind == "preheat":
+        # apps get ready for the arrival (Frame: TVs on, photos back)
+        house.insert(1, _hub_set_step("preparing"))
     amenities = [
         _preset("water_heater_on", "Start Water Heater", "fas fa-fire",
                 "climate.econet_hpwh", "Eco Mode"),
         _preset("hot_tub_on", "Start Hot Tub", "fas fa-hot-tub-person",
                 "climate.hot_tub_heater", "Standard"),
     ]
-    arrive = [_garage_step(10), _fridge_step(False), _media_step(True)]
+    arrive = [_garage_step(10), _fridge_step(False), _media_step(True),
+              _hub_set_step("home")]
     if kind == "preheat":
         arrive.append(_occupancy_step("home"))
     return [("house", house), ("amenities", amenities), ("arrive", arrive)]
