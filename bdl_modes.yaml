@@ -16,6 +16,12 @@ bdl_modes:
   ha_url: http://192.168.10.212:8123
   ha_token: !secret bdl_modes_ha_token
 
+  # BlackDiamondHub occupancy apps (Frame: TV photos + TV outlets). Hub MCP
+  # token with the "occupancy" preset (Settings -> MCP); it expires, so
+  # renew it before then. Leave hub_url out to skip the hub steps.
+  hub_url: http://192.168.10.216:8097/mcp
+  hub_token: !secret bdl_modes_hub_token
+
   # Season is decided once when an operation is created.
   season_entity: sensor.hvac_load_shift_metrics_outdoor_avg_day
   season_threshold_c: 15
