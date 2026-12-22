@@ -38,7 +38,12 @@ ZONE_THERMOSTATS = [
 # away heating matches the thermal battery's 12C idle setpoint
 ZONE_SETPOINTS = {
     SEASON_HEATING: {
-        "home": {"climate.ski_room": 19, "_default": 20},
+        "home": {
+            "climate.basement_bunk_rooms": 17.5,
+            "climate.basement_master": 17.5,
+            "climate.ski_room": 18,
+            "_default": 19,
+        },
         "away": {"_default": 12},
     },
     SEASON_COOLING: {

@@ -139,6 +139,14 @@ class Base(unittest.TestCase):
     def group(self, op, name):
         return [g for g in op["groups"] if g["name"] == name][0]
 
+    def assert_home_heat(self):
+        for zone, target in (("basement_bunk_rooms", 17.5), ("basement_master", 17.5),
+                             ("ski_room", 18), ("master_bedroom", 19), ("main_floor", 19)):
+            with self.subTest(zone=zone):
+                state = self.ha.states["climate." + zone]
+                self.assertEqual(state["state"], "heat")
+                self.assertEqual(state["attributes"]["temperature"], target)
+
 
 class TestHome(Base):
     def test_home_runs_everything_and_sets_state(self):
@@ -149,9 +157,7 @@ class TestHome(Base):
         self.assertEqual(self.ha.states["input_select.bdl_occupancy"]["state"],
                          "home")
         self.assertEqual(self.ha.states[bm_steps.AWAY_BOOLEAN]["state"], "off")
-        lr = self.ha.states["climate.main_floor"]
-        self.assertEqual(lr["attributes"]["temperature"], 20)
-        self.assertEqual(lr["state"], "heat")
+        self.assert_home_heat()
         self.assertEqual(self.ha.states["climate.hot_tub_heater"][
             "attributes"]["preset_mode"], "Standard")
         self.assertEqual(self.notes, [])
@@ -341,6 +347,7 @@ class TestPreheat(Base):
         self.assertEqual(self.ha.states["input_select.bdl_occupancy"][
             "state"], "preheat")
         # boolean off during preheat so TB stands down
+        self.assert_home_heat()
         self.assertEqual(self.ha.states[bm_steps.AWAY_BOOLEAN]["state"], "off")
         self.assertNotIn("climate.hot_tub_heater", self.ha.states)
         self.drain(until=arr - 1)
