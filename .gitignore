@@ -29,3 +29,6 @@ secrets.yaml
 *.db
 *.db-wal
 *.db-shm
+
+# Box-side backups and hand-edit leftovers on the AppDaemon host
+*.bak*
